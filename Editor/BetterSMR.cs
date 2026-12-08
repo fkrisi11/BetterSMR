@@ -75,6 +75,7 @@ namespace CustomUnityTools
         private Dictionary<string, int> m_VertexCountCache = new Dictionary<string, int>();
 
         private Material m_HighlightMaterial;
+        private readonly UnityEditor.IMGUI.Controls.BoxBoundsHandle m_BoundsHandle = new UnityEditor.IMGUI.Controls.BoxBoundsHandle();
 
         [SerializeField]
         private BlendShapeLayoutData m_LayoutData;
@@ -220,19 +221,145 @@ namespace CustomUnityTools
             }
         }
 
+        private const string k_EnabledPrefKey = "BetterSMR_Enabled";
+        private const string k_ToggleMenuPath = "CONTEXT/SkinnedMeshRenderer/Toggle BetterSMR";
+
+        private static bool IsBetterSMREnabled => EditorPrefs.GetBool(k_EnabledPrefKey, true);
+
+        [MenuItem(k_ToggleMenuPath, false, 1000)]
+        private static void ToggleBetterSMR(MenuCommand command)
+        {
+            EditorPrefs.SetBool(k_EnabledPrefKey, !IsBetterSMREnabled);
+            UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+        }
+
+        // Default bounds: the ones the model importer calculated, when the renderer still uses the imported mesh.
+        // Otherwise the mesh's vertices in root bone space at bind pose, so the result doesn't depend on the current pose.
+        private static Bounds CalculateDefaultBounds(SkinnedMeshRenderer renderer)
+        {
+            Mesh mesh = renderer.sharedMesh;
+            if (mesh == null) return renderer.localBounds;
+
+            if (PrefabUtility.GetCorrespondingObjectFromOriginalSource(renderer) is SkinnedMeshRenderer original
+                && original != renderer
+                && original.sharedMesh == mesh
+                && PrefabUtility.GetPrefabAssetType(original) == PrefabAssetType.Model)
+            {
+                return original.localBounds;
+            }
+
+            Matrix4x4 meshToBounds = Matrix4x4.identity;
+            if (renderer.rootBone != null)
+            {
+                int rootIndex = Array.IndexOf(renderer.bones, renderer.rootBone);
+                Matrix4x4[] bindposes = mesh.bindposes;
+                meshToBounds = rootIndex >= 0 && rootIndex < bindposes.Length
+                    ? bindposes[rootIndex]
+                    : renderer.rootBone.worldToLocalMatrix * renderer.transform.localToWorldMatrix;
+            }
+
+            Vector3[] vertices = mesh.vertices;
+            if (vertices.Length == 0) return new Bounds();
+
+            Bounds bounds = new Bounds(meshToBounds.MultiplyPoint3x4(vertices[0]), Vector3.zero);
+            for (int i = 1; i < vertices.Length; i++)
+            {
+                bounds.Encapsulate(meshToBounds.MultiplyPoint3x4(vertices[i]));
+            }
+            return bounds;
+        }
+
+        private void ResetBounds()
+        {
+            Undo.IncrementCurrentGroup();
+            int group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Reset Bounds");
+
+            foreach (SkinnedMeshRenderer smr in targets.OfType<SkinnedMeshRenderer>())
+            {
+                CopyBoundsWindow.WriteLocalBounds(smr, CalculateDefaultBounds(smr));
+            }
+
+            Undo.CollapseUndoOperations(group);
+            serializedObject.Update();
+            SceneView.RepaintAll();
+        }
+
+        // Draws "Reset", "Copy" and "Edit" on the right side of the Bounds label row. "Edit" turns on Unity's bounds
+        // edit mode, owned by this editor so DrawBoundsHandle shows handles for every selected renderer.
+        private void DrawBoundsButtons(Rect boundsRect, SkinnedMeshRenderer renderer)
+        {
+            const float buttonWidth = 44f;
+            const float buttonGap = 4f;
+            Rect editRect = new Rect(boundsRect.xMax - buttonWidth, boundsRect.y, buttonWidth, EditorGUIUtility.singleLineHeight);
+            Rect copyRect = new Rect(editRect.x - buttonGap - buttonWidth, editRect.y, buttonWidth, editRect.height);
+            Rect resetRect = new Rect(copyRect.x - buttonGap - buttonWidth, editRect.y, buttonWidth, editRect.height);
+
+            // Button textures are multiplied by backgroundColor, so the dark skin needs a stronger red to read as red.
+            Color previousBackground = GUI.backgroundColor;
+            GUI.backgroundColor = EditorGUIUtility.isProSkin ? new Color(1f, 0.3f, 0.3f) : new Color(1f, 0.55f, 0.55f);
+            bool resetClicked = GUI.Button(resetRect, new GUIContent("Reset", "Recalculate the bounds from the mesh at its bind pose."), EditorStyles.miniButton);
+            GUI.backgroundColor = previousBackground;
+            if (resetClicked)
+            {
+                ResetBounds();
+            }
+
+            if (GUI.Button(copyRect, new GUIContent("Copy", "Copy another renderer's bounds so they match in world space."), EditorStyles.miniButton))
+            {
+                CopyBoundsWindow.Open(targets.OfType<SkinnedMeshRenderer>());
+            }
+
+            bool isEditing = IsEditingBounds;
+            bool wantsEditing = GUI.Toggle(editRect, isEditing, new GUIContent("Edit", "Edit the bounds in the Scene view."), EditorStyles.miniButton);
+            if (wantsEditing != isEditing)
+            {
+                if (wantsEditing)
+                {
+                    UnityEditorInternal.EditMode.ChangeEditMode(UnityEditorInternal.EditMode.SceneViewEditMode.Collider, renderer.bounds, this);
+                }
+                else
+                {
+                    UnityEditorInternal.EditMode.QuitEditMode();
+                }
+            }
+        }
+
         public override void OnInspectorGUI()
         {
+            if (!IsBetterSMREnabled)
+            {
+                m_DefaultEditor.OnInspectorGUI();
+                return;
+            }
+
+            EditorGUILayout.LabelField("BetterSMR", new GUIStyle(EditorStyles.boldLabel) { alignment = TextAnchor.MiddleCenter, fontSize = 14 }, GUILayout.Height(20));
+
             serializedObject.Update();
             m_DefaultEditor.serializedObject.Update();
 
             SkinnedMeshRenderer renderer = target as SkinnedMeshRenderer;
 
+            // Bounds are drawn by hand (label row, then Center/Extent) so there can be a gap below the buttons row.
+            Rect boundsLabelRect = EditorGUILayout.GetControlRect();
+            GUIContent boundsLabel = new GUIContent("Bounds");
+            using (new EditorGUI.PropertyScope(boundsLabelRect, boundsLabel, m_AABB))
+            {
+                EditorGUI.LabelField(boundsLabelRect, boundsLabel);
+            }
+            DrawBoundsButtons(boundsLabelRect, renderer);
+            EditorGUILayout.Space(4);
+
             EditorGUI.BeginChangeCheck();
-            EditorGUILayout.PropertyField(m_AABB, new GUIContent("Bounds"));
+            EditorGUI.indentLevel++;
+            EditorGUILayout.PropertyField(m_AABB.FindPropertyRelative("m_Center"), new GUIContent("Center"));
+            EditorGUILayout.PropertyField(m_AABB.FindPropertyRelative("m_Extent"), new GUIContent("Extent"));
+            EditorGUI.indentLevel--;
             if (EditorGUI.EndChangeCheck())
             {
                 m_DirtyAABB.boolValue = false;
             }
+            EditorGUILayout.Space(6);
 
             EditorGUILayout.PropertyField(m_Mesh, new GUIContent("Mesh"));
             DrawCustomMaterialList();
@@ -431,17 +558,61 @@ namespace CustomUnityTools
             }
         }
 
-        public void OnSceneGUI()
-        {
-            if (m_DefaultEditor != null)
-            {
-                MethodInfo onSceneGUI = m_DefaultEditor.GetType().GetMethod("OnSceneGUI", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private bool IsEditingBounds =>
+            UnityEditorInternal.EditMode.editMode == UnityEditorInternal.EditMode.SceneViewEditMode.Collider
+            && UnityEditorInternal.EditMode.IsOwner(this);
 
-                if (onSceneGUI != null)
+        // Same handle Unity's SkinnedMeshRendererEditor uses, but drawn for every selected renderer: Unity calls
+        // OnSceneGUI once per target with 'target' set, whereas the default editor only ever knows its first target.
+        private void DrawBoundsHandle()
+        {
+            SkinnedMeshRenderer renderer = target as SkinnedMeshRenderer;
+            if (renderer == null) return;
+
+            Color wireColor = new Color(1f, 1f, 1f, 150f / 255f);
+
+            // With Update When Offscreen, Unity recalculates the bounds every frame and ignores the stored ones.
+            if (renderer.updateWhenOffscreen)
+            {
+                using (new Handles.DrawingScope(wireColor))
                 {
-                    onSceneGUI.Invoke(m_DefaultEditor, null);
+                    Bounds worldBounds = renderer.bounds;
+                    Handles.DrawWireCube(worldBounds.center, worldBounds.size);
+                }
+                return;
+            }
+
+            Transform boundsSpace = renderer.rootBone != null ? renderer.rootBone : renderer.transform;
+            Bounds localBounds = renderer.localBounds;
+
+            using (new Handles.DrawingScope(boundsSpace.localToWorldMatrix))
+            {
+                m_BoundsHandle.center = localBounds.center;
+                m_BoundsHandle.size = localBounds.size;
+                m_BoundsHandle.wireframeColor = wireColor;
+                m_BoundsHandle.handleColor = IsEditingBounds ? wireColor : Color.clear;
+
+                EditorGUI.BeginChangeCheck();
+                m_BoundsHandle.DrawHandle();
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(renderer, "Resize Bounds");
+                    renderer.localBounds = new Bounds(m_BoundsHandle.center, m_BoundsHandle.size);
                 }
             }
+        }
+
+        public void OnSceneGUI()
+        {
+            if (!IsBetterSMREnabled)
+            {
+                // Unity's own inspector is showing, so let its scene GUI (and its Edit Bounds button) do the work.
+                MethodInfo onSceneGUI = m_DefaultEditor?.GetType().GetMethod("OnSceneGUI", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                onSceneGUI?.Invoke(m_DefaultEditor, null);
+                return;
+            }
+
+            DrawBoundsHandle();
 
             if (m_HighlightMaterial == null)
             {
